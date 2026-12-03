@@ -58,6 +58,52 @@ What doesn't print well yet: triplets and notes shorter than a sixteenth (the gr
 mid-song, and some pickups (Schumann's Träumerei comes out a beat off). The score prints what the MIDI plays, so
 repeats come out as played (Mutopia's MIDIs skip them). Slurs, dynamics and clef changes aren't printed.
 
+## Publish a MusicXML score with a paired performance
+
+Install the Python dependencies with `python -m pip install 'verovio>=6,<7' CairoSVG fonttools` and make FFmpeg available.
+Run the command below with the MusicXML, its score MIDI, and the corresponding performance MIDI.
+
+```bash
+python blender/melody-bounce/prepare_musicxml.py my-piece score.musicxml score.mid performance.mid \
+  --audio performance.wav
+pnpm build
+pnpm preview
+```
+
+Use audio rendered from the performance MIDI with the same time zero. To synthesize it during preparation,
+install FluidSynth and pass `--soundfont piano.sf2` in place of `--audio`.
+Open `/melody?song=my-piece` in the preview. Verovio engraves the MusicXML on a continuous two-staff system.
+The score MIDI checks the ordered note pitches and the performance MIDI supplies the landing times and velocities.
+Repeated strikes of the same pitch must keep their order between the MIDI files. The score MIDI must have the
+same attacks as the MusicXML, including its repeat and ornament realization. Ties appear in the engraving, with
+light arrivals at played attacks.
+
+## ASAP23 and PC50 listening library
+
+The song picker groups the research catalog by ASAP23 and PC50. The performance menu switches between a human
+reference, the score MIDI, INSPIRE sample 1, and PT2 sample 1 at the nearest score note shared by both versions.
+Every version uses the same MusicXML engraving. Its own MIDI controls audio and animation timing. Attacks that
+cannot be matched to a printed head still sound in the original performance audio.
+
+Generate the library from the PianistTransformer workspace with the MusicXML dependencies above, plus
+`numpy`, `numba`, `mido`, FluidSynth, FFmpeg, and a piano SoundFont.
+
+```bash
+python blender/melody-bounce/prepare_test_recitals.py .. --soundfont /path/to/piano.sf2
+pnpm build
+pnpm preview
+```
+
+The generated library is under `static/recitals`. The per-work manifest records the source MIDI and the number of
+matched score attacks for each performance. The default work is Chopin's Fantaisie-Impromptu.
+
+### GitHub Pages
+
+Run `pnpm build:pages` after generating the complete research library. The static site in `build/pages`
+includes all 23 ASAP23 works and the first 25 PC50 works in listening order, with four performances each.
+Publish that directory at the root of the `gh-pages` branch, then select that branch and `/ (root)` in
+the repository's Pages settings. The project uses the `/melody/` base path for `cs-anonymous/melody`.
+
 ## Video
 Rendering a video also needs [Blender](https://www.blender.org) and ffmpeg:
 

@@ -1,6 +1,9 @@
 import { defineConfig } from 'vitest/config';
 import adapter from '@sveltejs/adapter-auto';
+import adapterStatic from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
+
+const pages = process.env.MELODY_PAGES === '1';
 
 export default defineConfig({
 	plugins: [
@@ -10,7 +13,9 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
-			adapter: adapter()
+			// The MIDI upload endpoints are available in development.
+			adapter: pages ? adapterStatic({ pages: 'build/pages', strict: false }) : adapter(),
+			paths: pages ? { base: '/melody' } : undefined
 		})
 	],
 	test: {

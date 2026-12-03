@@ -1,8 +1,12 @@
 <script lang="ts">
 	import { AFTERWARDS, type Afterwards } from './afterwards';
+	import type { Performance } from '../library';
 
 	interface Props {
 		song: string;
+		performances?: Performance[];
+		version?: string;
+		onPerformance?: (id: string) => void;
 		ready: boolean;
 		playing: boolean;
 		now: number;
@@ -23,7 +27,7 @@
 		onFullscreen?: () => void;
 	}
 
-	let { song, ready, playing, now, span, away, hover = $bindable(false), onToggle, onSeek, onSongs, afterwards = 'stop', fullscreen = false, onPrevious, onNext, onAfterwards, onFullscreen }: Props = $props();
+	let { song, performances, version, onPerformance, ready, playing, now, span, away, hover = $bindable(false), onToggle, onSeek, onSongs, afterwards = 'stop', fullscreen = false, onPrevious, onNext, onAfterwards, onFullscreen }: Props = $props();
 	const then = $derived(AFTERWARDS.find((a) => a.id === afterwards)!.then);
 
 	const clock = (t: number) => `${t < 0 ? '-' : ''}${Math.floor(Math.abs(t) / 60)}:${String(Math.floor(Math.abs(t) % 60)).padStart(2, '0')}`;
@@ -58,8 +62,16 @@
 	{/if}
 	<button class="title" onclick={onSongs} title="Pick a song (S)">
 		<span class="label">Now playing</span>
-		<span class="name">{song.replaceAll('-', ' ') || '…'}</span>
+		<span class="name">{song || '…'}</span>
 	</button>
+	{#if performances?.length}
+		<select class="performance" aria-label="Performance" title="Choose a performance" value={version}
+			disabled={!ready} onchange={(event) => onPerformance?.(event.currentTarget.value)}>
+			{#each performances as item (item.id)}
+				<option value={item.id}>{item.label}</option>
+			{/each}
+		</select>
+	{/if}
 	<div class="progress">
 		<div class="track"><div class="fill"></div></div>
 		<input
@@ -74,6 +86,11 @@
 		/>
 	</div>
 	<span class="time"><span class="now">{clock(now)}</span><span class="end">{clock(span.end)}</span></span>
+	<button class="camera-control" popovertarget="melody-camera-settings" aria-label="Camera settings" title="Camera settings">
+		<svg viewBox="0 0 24 24" aria-hidden="true">
+			<path d="M4 6h16M4 12h16M4 18h16M9 4v4m6 2v4m-6 2v4" />
+		</svg>
+	</button>
 	{#if onAfterwards}
 		<button class="tap repeat" class:on={afterwards !== 'stop'} onclick={onAfterwards} aria-label="After each song: {then}">
 			<!-- Lucide's repeat and repeat-1 (ISC) -->
@@ -91,3 +108,31 @@
 		</button>
 	{/if}
 </div>
+
+<style>
+	.player .camera-control {
+		display: grid;
+		place-items: center;
+		flex: none;
+		width: 30px;
+		height: 32px;
+	}
+	.camera-control svg {
+		width: 19px;
+		height: 19px;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.5;
+		stroke-linecap: round;
+	}
+	.performance {
+		flex: none;
+		max-width: 7rem;
+		padding: 5px 4px;
+		border: 1px solid rgb(255 255 255 / 26%);
+		border-radius: 5px;
+		background: #222222;
+		color: inherit;
+		font: inherit;
+	}
+</style>

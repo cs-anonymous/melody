@@ -1,6 +1,6 @@
 # Where the lights fly: each note's comet starts at a head of the chord before it on the same staff and lands on the
 # note's own head exactly at its onset. Pure maths on page coordinates (staff spaces, y up), no bpy.
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 import bisect, math
 
 Flight = namedtuple('Flight', 'note launch land origin target')  # times in s; origin, target: (x, y) on the page
@@ -21,17 +21,17 @@ def flights(song, staves, heads):
     """staves: score.chords(song); heads: {note: (x, y)}. One Flight per note, sorted by landing time."""
     out = []
     for staff in staves:
-        onsets = sorted({c.start for c in staff})
-        by_onset = {s: sorted((n for c in staff if c.start == s for n in c.notes), key=lambda n: song.notes[n].pitch)
-                    for s in onsets}
+        by_onset = defaultdict(list)
+        for chord in staff:
+            by_onset[chord.start].extend(chord.notes)
         before = None
-        for s in onsets:
-            notes = by_onset[s]
+        for s in sorted(by_onset):
+            notes = sorted(by_onset[s], key=lambda n: song.notes[n].pitch)
             for k, n in enumerate(notes):
                 land = song.notes[n].start
                 target = heads[n]
                 prev = before and before[int(k * (len(before) - 1) / max(len(notes) - 1, 1) + 0.5)]
-                if prev is None or target[0] - heads[prev][0] > FARTHEST:
+                if prev is None or song.notes[prev].start >= land or abs(target[0] - heads[prev][0]) > FARTHEST:
                     origin, launch = (target[0] + ENTRY[0], target[1] + ENTRY[1]), land - MAX_FLIGHT
                 else:
                     origin = heads[prev]
@@ -89,7 +89,16 @@ def arc(flight, u):
 def in_shot(flights_, times, linger):
     """Per time, the page (x, y) of the origin and target of every comet in the air or landed within linger seconds;
     gaps hold the nearest so the camera never loses its place."""
-    out = [[p for f in flights_ if f.launch <= t <= f.land + linger for p in (f.origin, f.target)] for t in times]
+    by_launch = iter(sorted(flights_, key=lambda f: f.launch))
+    upcoming = next(by_launch, None)
+    active = []
+    out = []
+    for t in times:
+        while upcoming is not None and upcoming.launch <= t:
+            active.append(upcoming)
+            upcoming = next(by_launch, None)
+        active = [f for f in active if t <= f.land + linger]
+        out.append([p for f in active for p in (f.origin, f.target)])
     known = [i for i, v in enumerate(out) if v]
     if not known:
         raise ValueError('no flights')

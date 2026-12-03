@@ -11,8 +11,32 @@ import { duration, framingAt, INK, type Prepared } from './melody';
 import { createPaper } from './paper';
 import { scoreGeometry } from './score';
 
-/** Blender's 50 mm lens on its 36 mm sensor: the view the framing allows for (settings.VIEW). */
-const HORIZONTAL_FOV = 2 * Math.atan(18 / 50);
+export type BackgroundLight = 'overhead' | 'camera';
+
+export interface CameraView {
+	elevation: number;
+	fieldOfView: number;
+	scoreTilt: number;
+	backgroundLight: BackgroundLight;
+	lightBrightness: number;
+	lightTemperature: number;
+}
+
+export const CAMERA_ELEVATION = { min: 10, max: 90, initial: 60 };
+export const CAMERA_FIELD_OF_VIEW = { min: 30, max: 100, initial: 70 };
+export const SCORE_TILT = { min: -45, max: 45, initial: 10 };
+export const LIGHT_BRIGHTNESS = { min: 0, max: 100, initial: 50 };
+export const LIGHT_TEMPERATURE = { min: 2000, max: 10000, initial: 5000 };
+export const CAMERA_PRESETS = [
+	{ label: 'Preset 1', view: { elevation: CAMERA_ELEVATION.initial, fieldOfView: CAMERA_FIELD_OF_VIEW.initial, scoreTilt: SCORE_TILT.initial } },
+	{ label: 'Preset 2', view: { elevation: 45, fieldOfView: 60, scoreTilt: 20 } }
+] as const;
+export const DEFAULT_CAMERA_VIEW: CameraView = {
+	...CAMERA_PRESETS[0].view,
+	backgroundLight: 'camera',
+	lightBrightness: LIGHT_BRIGHTNESS.initial,
+	lightTemperature: LIGHT_TEMPERATURE.initial
+};
 // a dim, neutral light high over the point looked at, falling off into the dark: the lit heads' pools do the real
 // lighting
 const FILL = new THREE.Color(0.9, 0.92, 1.0);
@@ -28,7 +52,20 @@ const BLOOM_SWELL = 0.3;
 const INK_COLOUR = new THREE.Color(0.006, 0.006, 0.006);
 const STAFF_COLOUR = new THREE.Color(0.015, 0.015, 0.015); // the staff lines a shade lighter and matte, as in build.py
 
+/** Tanner Helland's approximation of a black-body colour in sRGB. */
+function setLightTemperature(color: THREE.Color, kelvin: number) {
+	const temperature = kelvin / 100;
+	const red = temperature <= 66 ? 255 : 329.698727446 * (temperature - 60) ** -0.1332047592;
+	const green = temperature <= 66
+		? 99.4708025861 * Math.log(temperature) - 161.1195681661
+		: 288.1221695283 * (temperature - 60) ** -0.0755148492;
+	const blue = temperature >= 66 ? 255 : 138.5177312231 * Math.log(temperature - 10) - 305.0447927307;
+	const channel = (value: number) => THREE.MathUtils.clamp(value / 255, 0, 1);
+	color.setRGB(channel(red), channel(green), channel(blue), THREE.SRGBColorSpace);
+}
+
 export interface Stage {
+	setView(view: CameraView): void;
 	/** Shows a song: its score on the paper, its comets and heads. */
 	show(song: Prepared, svg: string): void;
 	/** Shows nothing: the song was taken away. */
@@ -36,7 +73,7 @@ export interface Stage {
 	dispose(): void;
 }
 
-/** The melody on the page, live: the score on paper, the comets, a dim fill light and the low camera following the music,
+/** The melody on the page, live: the score on paper, the comets, a dim fill light and the camera following the music,
  * as built by blender/melody-bounce/build.py. Coordinates are page units (staff spaces), z up, as in Blender.
  * time() is the song time to draw each frame. */
 export function createStage(host: HTMLElement, time: () => number): Stage {
@@ -49,9 +86,19 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 	const scene = new THREE.Scene();
 	scene.background = new THREE.Color(0, 0, 0);
 	const camera = new THREE.PerspectiveCamera(30, 1, 0.5, 3000);
-	camera.up.set(0, 0, 1);
+	let view = DEFAULT_CAMERA_VIEW;
+	const updateProjection = () => {
+		const horizontalHalfAngle = THREE.MathUtils.degToRad(view.fieldOfView / 2);
+		camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(horizontalHalfAngle) / camera.aspect));
+		camera.updateProjectionMatrix();
+	};
 	const fill = new THREE.PointLight(FILL, FILL_POWER, 0, 2);
-	scene.add(fill);
+	const scoreLight = new THREE.DirectionalLight(0xffffff, 0);
+	const focusLight = new THREE.PointLight(0xffffff, 0);
+	scoreLight.position.set(0, 0, 1);
+	setLightTemperature(scoreLight.color, DEFAULT_CAMERA_VIEW.lightTemperature);
+	focusLight.color.copy(scoreLight.color);
+	scene.add(fill, scoreLight, scoreLight.target, focusLight);
 	const paper = createPaper(renderer.capabilities.getMaxAnisotropy());
 	// glossy, as printing ink dries: its chamfered edges catch the fill and the glows; the staff lines under it matte
 	const ink = new THREE.Mesh(new THREE.BufferGeometry(), [
@@ -61,6 +108,7 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 	scene.add(paper.mesh, ink);
 	const overlay = new THREE.Scene(); // the comets, after the depth of field
 	let song: Prepared | undefined;
+	let scoreSvg: string | undefined;
 	let lights: Lights | undefined;
 	let pulse = (_t: number) => 0;
 
@@ -89,9 +137,7 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 		renderer.setSize(w, h);
 		composer.setSize(w, h);
 		camera.aspect = w / h;
-		// keep Blender's horizontal view whatever the window's shape, so every comet the framing allows for is in shot
-		camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(HORIZONTAL_FOV / 2) / camera.aspect));
-		camera.updateProjectionMatrix();
+		updateProjection();
 		lights?.setViewHeight(renderer.getDrawingBufferSize(buffer).y);
 	};
 	const observer = new ResizeObserver(resize);
@@ -99,6 +145,10 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 	resize();
 
 	const offset = new THREE.Vector3();
+	const right = new THREE.Vector3();
+	const up = new THREE.Vector3();
+	const backward = new THREE.Vector3();
+	const orientation = new THREE.Matrix4();
 	renderer.setAnimationLoop(() => {
 		if (!song || !lights) return;
 		const t = time();
@@ -106,11 +156,29 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 		const curtain = curtainAt(duration(song), t);
 		const { centre, back: framed } = framingAt(song, t);
 		const back = framed * curtain.back;
-		// camera and fill ride along with the point looked at (build.follow); the camera backs off along its view
-		offset.fromArray(settings.camera).multiplyScalar(back);
+		// Orbit around the point on the score while keeping the framing distance and direction along the paper.
+		const [x, y, z] = settings.camera;
+		const distance = Math.hypot(x, y, z) * back;
+		const elevation = THREE.MathUtils.degToRad(view.elevation);
+		const heightRatio = Math.sin(elevation);
+		const azimuthLength = Math.hypot(x, y);
+		const alongPaper = view.elevation === 90 ? 0 : Math.cos(elevation) / azimuthLength;
+		backward.set(x * alongPaper, y * alongPaper, heightRatio);
+		offset.copy(backward).multiplyScalar(distance);
 		camera.position.set(centre, settings.staffMid, 0).add(offset);
-		camera.lookAt(centre, settings.staffMid, 0);
-		(focus.uniforms as { focus: { value: number } }).focus.value = offset.length();
+		// Use the same screen-right direction at every elevation, including directly overhead.
+		right.set(-y / azimuthLength, x / azimuthLength, 0);
+		up.crossVectors(backward, right);
+		camera.quaternion.setFromRotationMatrix(orientation.makeBasis(right, up, backward));
+		// Measure the projected +X axis at the aim point, then roll to the requested screen angle.
+		const projectedTilt = Math.atan2(-x * heightRatio, -y);
+		camera.rotateZ(projectedTilt - THREE.MathUtils.degToRad(view.scoreTilt));
+		if (view.backgroundLight === 'camera') {
+			focusLight.position.set(centre, settings.staffMid, distance);
+			// Keep brightness at the aim point consistent as the source moves closer or farther away.
+			focusLight.intensity = (view.lightBrightness / 100) * distance ** 2;
+		}
+		(focus.uniforms as { focus: { value: number } }).focus.value = distance;
 		const spread = back ** FILL_SPREAD;
 		fill.position.set(centre, settings.staffMid, 0).addScaledVector(FILL_AT, spread);
 		const swell = pulse(t);
@@ -123,12 +191,25 @@ export function createStage(host: HTMLElement, time: () => number): Stage {
 	});
 
 	return {
+		setView(next) {
+			const projectionChanged = view.fieldOfView !== next.fieldOfView;
+			view = next;
+			if (projectionChanged) updateProjection();
+			scoreLight.intensity = next.backgroundLight === 'overhead' ? next.lightBrightness / 100 : 0;
+			focusLight.intensity = 0;
+			setLightTemperature(scoreLight.color, next.lightTemperature);
+			focusLight.color.copy(scoreLight.color);
+		},
 		show(next, svg) {
 			song = next;
-			ink.geometry.dispose();
-			ink.geometry = scoreGeometry(svg, INK);
-			gpuOnly(ink);
-			paper.fit(next.page.box);
+			if (scoreSvg !== svg) {
+				const geometry = scoreGeometry(svg, INK);
+				ink.geometry.dispose();
+				ink.geometry = geometry;
+				gpuOnly(ink);
+				paper.fit(next.page.box);
+				scoreSvg = svg;
+			}
 			if (lights) {
 				scene.remove(lights.paper);
 				overlay.remove(lights.overlay);

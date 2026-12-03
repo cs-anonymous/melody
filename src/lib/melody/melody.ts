@@ -4,6 +4,8 @@ export const INK = 0.1;
 
 /** A song as prepare.py writes it, in page units (staff spaces, y up) and seconds from the first note. */
 export interface Prepared {
+	/** Shared score attack ID and the time this performance reaches it. */
+	anchors?: [number, number][];
 	page: { box: number };
 	end: number;
 	/** note, launch, land, origin x, origin y, target x, target y */
@@ -25,6 +27,22 @@ export interface Prepared {
 		arc: number;
 		maxArc: number;
 	};
+}
+
+export function correspondingTime(from: Prepared, to: Prepared, time: number): number {
+	if (time < 0 || !from.anchors || !to.anchors) return time;
+	const target = new Map(to.anchors);
+	let nearest = Infinity;
+	let position = 0;
+	for (const [id, start] of from.anchors) {
+		const next = target.get(id);
+		const distance = Math.abs(time - start);
+		if (next !== undefined && distance < nearest) {
+			nearest = distance;
+			position = next;
+		}
+	}
+	return position;
 }
 
 /** Where the camera looks and how far back it stands at song time t, between the per-frame samples. */

@@ -2,9 +2,13 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { createStage, type Stage } from '#lib/melody/stage.ts';
+	import { resolve } from '$app/paths';
+	import {
+		CAMERA_ELEVATION, CAMERA_FIELD_OF_VIEW, CAMERA_PRESETS, DEFAULT_CAMERA_VIEW, LIGHT_BRIGHTNESS, LIGHT_TEMPERATURE,
+		SCORE_TILT, createStage, type CameraView, type Stage
+	} from '#lib/melody/stage.ts';
 	import { createPlayback, type Playback } from '#lib/melody/playback.ts';
-	import { duration, type Prepared } from '#lib/melody/melody.ts';
+	import { correspondingTime, duration, type Prepared } from '#lib/melody/melody.ts';
 	import Player from '#lib/melody/player/Player.svelte';
 	import SongPicker from '#lib/melody/player/SongPicker.svelte';
 	import Shortcuts from '#lib/melody/player/Shortcuts.svelte';
@@ -12,16 +16,21 @@
 	import Card from '#lib/melody/player/Card.svelte';
 	import { screenAt, withCurtain } from '#lib/melody/curtain.ts';
 	import { actionFor, SHORTCUTS, type Action } from '#lib/melody/player/shortcuts.ts';
-	import { library } from '#lib/melody/library.ts';
+	import { library, recitalFiles, type Recital } from '#lib/melody/library.ts';
 	import { SKINS, skinAfter, type Skin } from '#lib/melody/player/skins.ts';
 	import { AFTERWARDS, afterwardsAfter, songAfter, stepFrom, type Afterwards } from '#lib/melody/player/afterwards.ts';
 
 	const IDLE = 3000; // ms without the pointer moving before the playing player fades away
+	const lightControls = [
+		{ key: 'lightBrightness', label: 'Brightness', range: LIGHT_BRIGHTNESS, unit: '%', step: 1 },
+		{ key: 'lightTemperature', label: 'Color temperature', range: LIGHT_TEMPERATURE, unit: ' K', step: 100 }
+	] as const;
 	const SKIP = 5; // s the arrow keys jump
 	const TITLE = 3000; // ms a song played on to shows its title before it starts
 	const RESTARTS = 3; // s into a song after which previous goes back to its start, as on a music player
 	const SLOW = 300; // ms a song may take to open before the loading card shows: a prepared one opens without a flash
-	const songsAt = library(import.meta.env.DEV);
+	const base = resolve('/').slice(0, -1);
+	const songsAt = library(import.meta.env.DEV, base);
 	const NO_SONGS = songsAt.editable ? 'No songs yet: press A to add a .mid, or drop one on the page.' : 'No songs published yet.';
 	// the built site plays only published songs: adding one is `pnpm dev` on the machine with Python and LilyPond
 	const shortcuts = SHORTCUTS.filter((s) => songsAt.editable || s.action !== 'add');
@@ -32,6 +41,11 @@
 	let playback = $state.raw<Playback>();
 	let songs = $state.raw<string[]>([]);
 	let song = $state('');
+	let recitals = $state.raw<Recital[]>([]);
+	let version = $state('');
+	let displayed: { song: string; data: Prepared; svg: string } | undefined;
+	const works = $derived(Object.fromEntries(recitals.map((work) => [work.id, work])));
+	const title = $derived(works[song]?.title ?? song.replaceAll('-', ' '));
 	let span = $state.raw({ start: 0, end: 0 });
 	let now = $state(0);
 	let playing = $state(false);
@@ -52,6 +66,8 @@
 	let touch = $state(false);
 	let canFull = $state(false);
 	let fullscreen = $state(false);
+	let cameraOpen = $state(false);
+	let cameraView = $state.raw<CameraView>(DEFAULT_CAMERA_VIEW);
 	let toast = $state('');
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -59,7 +75,7 @@
 	let waitTimer: ReturnType<typeof setInterval> | undefined;
 	let titleTimer: ReturnType<typeof setTimeout> | undefined;
 	let chooser: HTMLInputElement;
-	const away = $derived(hidden || (playing && idle && !hover && !picking && !helping && !adding));
+	const away = $derived(hidden || (playing && idle && !hover && !picking && !helping && !adding && !cameraOpen));
 	const screen = $derived(preparing ? (slow ? 'loading' : undefined) : screenAt({ playing, t: now, run: span }));
 
 	async function fetchOk(url: string, init?: RequestInit) {
@@ -70,7 +86,12 @@
 
 	/** Prepares the song if it needs to (the server runs prepare.py), then shows it at its start, paused; `playOn`: it
 	 * starts by itself once its title has shown. */
-	async function load(name: string, playOn = false) {
+	async function load(name: string, playOn = false, preferred = version, at?: number) {
+		const work = works[name];
+		const next = work?.performances.find(({ id }) => id === preferred) ??
+			work?.performances.find(({ id }) => id === 'inspire') ?? work?.performances[0];
+		const previous = displayed?.song === name ? displayed : undefined;
+		version = next?.id ?? '';
 		const ticket = ++loading;
 		clearTimeout(titleTimer);
 		playback?.dispose();
@@ -78,21 +99,27 @@
 		error = '';
 		setPreparing(true);
 		try {
-			const files = songsAt.files(name);
-			const data: Prepared = await (await fetchOk(files.data)).json();
-			const [svg, wav] = await Promise.all([
-				fetchOk(files.score).then((r) => r.text()),
+			const files = next ? recitalFiles(name, next.id, base) : songsAt.files(name);
+			const [data, svg, wav]: [Prepared, string, ArrayBuffer] = await Promise.all([
+				fetchOk(files.data).then((r) => r.json()),
+				previous?.svg ?? fetchOk(files.score).then((r) => r.text()),
 				fetchOk(files.audio).then((r) => r.arrayBuffer())
 			]);
 			const sound = await audio!.decodeAudioData(wav);
 			if (ticket !== loading) return; // another song was picked meanwhile
 			stage!.show(data, svg);
+			displayed = { song: name, data, svg };
 			span = withCurtain(duration(data));
 			// at the end, from inside the frame asking the time: what comes next waits for that frame to finish
 			playback = createPlayback(sound, audio!, span.start, span.end, () => setTimeout(playAfter));
-			if (playOn) titleTimer = setTimeout(() => playback?.play(), TITLE);
+			if (previous && at !== undefined) {
+				playback.seek(correspondingTime(previous.data, data, at));
+				if (playOn) playback.play();
+			} else if (playOn) titleTimer = setTimeout(() => playback?.play(), TITLE);
 			setPreparing(false);
-			void goto(`?song=${encodeURIComponent(name)}`, { shallow: true, replace: true });
+			const params = new URLSearchParams({ song: name });
+			if (next) params.set('performance', next.id);
+			void goto(`?${params}`, { shallow: true, replace: true });
 		} catch (e) {
 			if (ticket !== loading) return;
 			setPreparing(false);
@@ -139,6 +166,20 @@
 		load(name);
 	}
 
+	function pickVersion(value: string) {
+		if (value !== version) void load(song, playback?.playing, value, playback?.time());
+	}
+
+	async function readLibrary() {
+		const [builtIn, catalog] = await Promise.all([
+			fetchOk(songsAt.list).then((r) => r.json()) as Promise<string[]>,
+			fetch(`${base}/recitals/index.json`, { cache: 'no-store' }).then(async (r): Promise<Recital[]> =>
+				r.status === 404 ? [] : r.ok ? await r.json() : Promise.reject(new Error(r.statusText)))
+		]);
+		recitals = catalog;
+		return [...catalog.map((work) => work.id), ...builtIn];
+	}
+
 	/** The song `by` along, wrapping round, playing on if one plays now; previous, past its first seconds, goes back to
 	 * its start instead. */
 	function step(by: 1 | -1) {
@@ -173,10 +214,10 @@
 		try {
 			const form = new FormData();
 			form.append('file', file);
-			const res = await fetch('/api/melody', { method: 'POST', body: form });
+			const res = await fetch(songsAt.list, { method: 'POST', body: form });
 			const body = await res.json().catch(() => null);
 			if (!res.ok) throw new Error(body?.message ?? res.statusText);
-			songs = await (await fetchOk(songsAt.list)).json();
+			songs = await readLibrary();
 			say(`Added ${body.song}`);
 			pick(body.song);
 		} catch (e) {
@@ -187,9 +228,9 @@
 	/** Moves a song to the Trash; when it is the one playing, the next takes its place. */
 	async function deleteSong(name: string) {
 		try {
-			await fetchOk(`/api/melody/${encodeURIComponent(name)}`, { method: 'DELETE' });
+			await fetchOk(songsAt.files(name).data, { method: 'DELETE' });
 			const at = songs.indexOf(name);
-			songs = await (await fetchOk(songsAt.list)).json();
+			songs = await readLibrary();
 			say(`Moved ${name.replaceAll('-', ' ')} to the Trash`);
 			if (name !== song) return;
 			song = songs[Math.min(at, songs.length - 1)] ?? '';
@@ -253,12 +294,27 @@
 
 	function onKey(e: KeyboardEvent) {
 		const t = e.target;
-		const target = t instanceof HTMLInputElement && t.type !== 'range' ? 'text' : t instanceof HTMLButtonElement ? 'button' : 'other';
+		if (cameraOpen && (e.key === 'Escape' || (t instanceof HTMLElement && t.closest('#melody-camera-settings')))) return;
+		const target = t instanceof HTMLSelectElement || (t instanceof HTMLInputElement && t.type !== 'range') ? 'text' : t instanceof HTMLButtonElement ? 'button' : 'other';
 		const action = actionFor(e, target);
 		if (!action || ((picking || adding) && action !== 'close')) return;
 		e.preventDefault();
 		wake();
 		actions[action]();
+	}
+
+	function setCameraView(view: CameraView) {
+		cameraView = view;
+		stage?.setView(view);
+		for (const [key, value] of Object.entries(view)) {
+			localStorage.setItem(`melody.camera.${key}`, String(value));
+		}
+	}
+
+	function savedCameraValue(key: Exclude<keyof CameraView, 'backgroundLight'>, range: { min: number; max: number; initial: number }) {
+		const stored = localStorage.getItem(`melody.camera.${key}`);
+		const value = stored === null ? range.initial : Number(stored);
+		return value >= range.min && value <= range.max ? value : range.initial;
 	}
 
 	onMount(() => {
@@ -276,13 +332,22 @@
 			playing = playback?.playing ?? false;
 			return t;
 		});
-		fetchOk(songsAt.list)
-			.then((r) => r.json())
+		const backgroundLight = localStorage.getItem('melody.camera.backgroundLight');
+		cameraView = {
+			elevation: savedCameraValue('elevation', CAMERA_ELEVATION),
+			fieldOfView: savedCameraValue('fieldOfView', CAMERA_FIELD_OF_VIEW),
+			scoreTilt: savedCameraValue('scoreTilt', SCORE_TILT),
+			backgroundLight: backgroundLight === 'camera' || backgroundLight === 'overhead' ? backgroundLight : DEFAULT_CAMERA_VIEW.backgroundLight,
+			lightBrightness: savedCameraValue('lightBrightness', LIGHT_BRIGHTNESS),
+			lightTemperature: savedCameraValue('lightTemperature', LIGHT_TEMPERATURE)
+		};
+		stage.setView(cameraView);
+		readLibrary()
 			.then((list: string[]) => {
 				songs = list;
 				const wanted = page.url.searchParams.get('song');
-				song = wanted && list.includes(wanted) ? wanted : list[0] ?? '';
-				if (song) load(song);
+				song = wanted && list.includes(wanted) ? wanted : list.includes('pc50-01') ? 'pc50-01' : list[0] ?? '';
+				if (song) load(song, false, page.url.searchParams.get('performance') ?? '');
 				else error = NO_SONGS;
 			})
 			.catch((e: Error) => (error = `Songs: ${e.message}`));
@@ -315,7 +380,10 @@
 
 <div class="melody" data-skin={skin}>
 	<Player
-		{song}
+		song={title}
+		performances={works[song]?.performances}
+		{version}
+		onPerformance={pickVersion}
 		ready={!!playback}
 		{playing}
 		{now}
@@ -332,8 +400,55 @@
 		onAfterwards={touch ? actions.afterwards : undefined}
 		onFullscreen={touch && canFull ? actions.fullscreen : undefined}
 	/>
+	<div id="melody-camera-settings" class="camera-settings" popover role="group" aria-labelledby="melody-camera-title"
+		ontoggle={(event) => (cameraOpen = event.newState === 'open')}>
+		<div class="camera-heading">
+			<h2 id="melody-camera-title">Camera settings</h2>
+			<button type="button" popovertarget="melody-camera-settings" popovertargetaction="hide" aria-label="Close camera settings">×</button>
+		</div>
+		<div class="camera-presets" role="group" aria-label="Camera presets">
+			{#each CAMERA_PRESETS as { label, view } (label)}
+				<button type="button"
+					aria-pressed={cameraView.elevation === view.elevation && cameraView.fieldOfView === view.fieldOfView && cameraView.scoreTilt === view.scoreTilt}
+					onclick={() => setCameraView({ ...cameraView, ...view })}>{label}</button>
+			{/each}
+		</div>
+		<div class="camera-label">
+			<label for="melody-camera-angle">View angle</label>
+			<output for="melody-camera-angle">{cameraView.elevation}°</output>
+		</div>
+		<input id="melody-camera-angle" type="range" min={CAMERA_ELEVATION.min} max={CAMERA_ELEVATION.max} value={cameraView.elevation}
+			oninput={(event) => setCameraView({ ...cameraView, elevation: event.currentTarget.valueAsNumber })} />
+		<div class="camera-label">
+			<label for="melody-camera-fov">Field of view</label>
+			<output for="melody-camera-fov">{cameraView.fieldOfView}°</output>
+		</div>
+		<input id="melody-camera-fov" type="range" min={CAMERA_FIELD_OF_VIEW.min} max={CAMERA_FIELD_OF_VIEW.max} value={cameraView.fieldOfView}
+			oninput={(event) => setCameraView({ ...cameraView, fieldOfView: event.currentTarget.valueAsNumber })} />
+		<div class="camera-label">
+			<label for="melody-camera-scoreTilt">Score tilt</label>
+			<output for="melody-camera-scoreTilt">{cameraView.scoreTilt}°</output>
+		</div>
+		<input id="melody-camera-scoreTilt" type="range" min={SCORE_TILT.min} max={SCORE_TILT.max} value={cameraView.scoreTilt}
+			oninput={(event) => setCameraView({ ...cameraView, scoreTilt: event.currentTarget.valueAsNumber })} />
+		<label class="camera-label light-mode" for="melody-camera-light-mode">Background light</label>
+		<select id="melody-camera-light-mode" value={cameraView.backgroundLight}
+			onchange={(event) => setCameraView({ ...cameraView, backgroundLight: event.currentTarget.value === 'camera' ? 'camera' : 'overhead' })}>
+			<option value="overhead">Overhead directional light</option>
+			<option value="camera">Focus point light</option>
+		</select>
+		{#each lightControls as { key, label, range, unit, step } (key)}
+			<div class="camera-label">
+				<label for="melody-camera-{key}">{label}</label>
+				<output for="melody-camera-{key}">{cameraView[key]}{unit}</output>
+			</div>
+			<input id="melody-camera-{key}" type="range" min={range.min} max={range.max} {step} value={cameraView[key]}
+				oninput={(event) => setCameraView({ ...cameraView, [key]: event.currentTarget.valueAsNumber })} />
+		{/each}
+		<button type="button" class="camera-reset" onclick={() => setCameraView(DEFAULT_CAMERA_VIEW)}>Reset view</button>
+	</div>
 
-	{#if picking}<SongPicker {songs} current={song} onPick={pick} onClose={() => (picking = false)} onAdd={songsAt.editable ? openAdding : undefined} onDelete={songsAt.editable ? deleteSong : undefined} />{/if}
+	{#if picking}<SongPicker {songs} {works} current={song} onPick={pick} onClose={() => (picking = false)} onAdd={songsAt.editable ? openAdding : undefined} onDelete={songsAt.editable ? deleteSong : undefined} />{/if}
 	<input
 		class="chooser"
 		type="file"
@@ -349,7 +464,7 @@
 	{#if helping}<Shortcuts {shortcuts} onClose={() => (helping = false)} />{/if}
 	{#if adding}<AddSong onChoose={() => chooser.click()} onClose={() => (adding = false)} />{/if}
 
-	<Card {screen} {song} {waited} {afterwards} />
+	<Card {screen} song={title} {waited} {afterwards} />
 
 	<div class="status" role="status">
 		{#if error}<span class="toast error">{error}</span>{/if}
@@ -358,6 +473,79 @@
 </div>
 
 <style>
+	.camera-settings {
+		inset: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) auto auto;
+		box-sizing: border-box;
+		width: min(300px, calc(100vw - 32px));
+		max-height: calc(100dvh - 32px);
+		overflow-y: auto;
+		margin: 0;
+		padding: 16px;
+		border: 1px solid rgb(255 255 255 / 20%);
+		border-radius: 12px;
+		background: #191817;
+		color: #f4ead6;
+		box-shadow: 0 12px 35px rgb(0 0 0 / 45%);
+	}
+
+	.camera-heading, .camera-label, .camera-presets {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.camera-heading, .camera-label {
+		justify-content: space-between;
+	}
+
+	.camera-heading h2 {
+		margin: 0;
+		font-size: 15px;
+	}
+
+	.camera-label, .camera-presets {
+		margin-top: 12px;
+	}
+
+	.camera-label output {
+		font-variant-numeric: tabular-nums;
+	}
+
+	.camera-settings input {
+		width: 100%;
+		margin: 5px 0;
+		accent-color: #e2bd72;
+	}
+
+	.camera-settings button {
+		padding: 4px 9px;
+		border: 1px solid rgb(255 255 255 / 20%);
+		border-radius: 5px;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+	}
+
+	.camera-settings select {
+		box-sizing: border-box;
+		width: 100%;
+		margin-top: 4px;
+		padding: 5px 7px;
+		border: 1px solid rgb(255 255 255 / 20%);
+		border-radius: 5px;
+		background: #242220;
+		color: inherit;
+		font: inherit;
+	}
+
+	.camera-settings button[aria-pressed='true'] {
+		background: rgb(226 189 114 / 20%);
+	}
+
+	.camera-reset {
+		margin-top: 9px;
+	}
 	:global(html, body) {
 		margin: 0;
 		height: 100%;
